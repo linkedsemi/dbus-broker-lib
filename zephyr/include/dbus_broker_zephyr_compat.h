@@ -230,6 +230,7 @@ int setgroups(size_t size, const gid_t *list);
 int setgid(gid_t gid);
 int setuid(uid_t uid);
 int fcntl(int fd, int cmd, ...);
+int memfd_create(const char *name, unsigned int flags);
 int k_thread_get_id(const void *thread);
 extern char *program_invocation_short_name;
 

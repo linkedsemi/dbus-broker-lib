@@ -31,6 +31,10 @@
  * Return: New memfd file-descriptor on success, -1 on failure.
  */
 static inline int syscall_memfd_create(const char *name, unsigned int flags) {
+#ifdef __ZEPHYR__
+        /* Zephyr has no Linux syscall dispatch; use the ported implementation. */
+        return memfd_create(name, flags);
+#else
         /* Make Travis happy. */
 #if defined __NR_memfd_create
         long nr = __NR_memfd_create;
@@ -46,6 +50,7 @@ static inline int syscall_memfd_create(const char *name, unsigned int flags) {
 #  error "__NR_memfd_create is undefined"
 #endif
         return (int)syscall(nr, name, flags);
+#endif
 }
 
 /**
