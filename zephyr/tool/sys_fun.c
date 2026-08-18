@@ -95,13 +95,13 @@ ssize_t getrandom(void *buf, size_t buflen, unsigned int flags)
 // }
 
 /* mkstemp implementation - not supported */
-int mkstemp(char *template)
-{
-    ARG_UNUSED(template);
+// int mkstemp(char *template)
+// {
+//     ARG_UNUSED(template);
     
-    errno = ENOTSUP;
-    return -1;
-}
+//     errno = ENOTSUP;
+//     return -1;
+// }
 
 /* tempnam implementation - not supported */
 char *tempnam(const char *dir, const char *pfx)
