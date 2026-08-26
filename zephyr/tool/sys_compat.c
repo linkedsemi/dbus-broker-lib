@@ -161,14 +161,14 @@ static int memfd_ftruncate(struct memfd_obj *mfd, off_t length)
 		return 0;
 	}
 
-	new_mem = k_calloc(1, length ? (size_t)length : 1);
+	new_mem = calloc(1, length ? (size_t)length : 1);
 	if (new_mem == NULL) {
 		errno = ENOMEM;
 		return -1;
 	}
 	if (mfd->mem != NULL) {
 		memcpy(new_mem, mfd->mem, MIN(mfd->size, (size_t)length));
-		k_free(mfd->mem);
+		free(mfd->mem);
 	}
 	mfd->mem = new_mem;
 	mfd->size = (size_t)length;
@@ -209,9 +209,9 @@ static int memfd_close(void *obj)
 	struct memfd_obj *mfd = obj;
 
 	if (mfd->mem != NULL) {
-		k_free(mfd->mem);
+		free(mfd->mem);
 	}
-	k_free(mfd);
+	free(mfd);
 	return 0;
 }
 
@@ -270,7 +270,7 @@ int memfd_create(const char *name, unsigned int flags)
 	ARG_UNUSED(name);
 	ARG_UNUSED(flags);
 
-	mfd = k_calloc(1, sizeof(*mfd));
+	mfd = calloc(1, sizeof(*mfd));
 	if (mfd == NULL) {
 		errno = ENOMEM;
 		return -1;
@@ -278,7 +278,7 @@ int memfd_create(const char *name, unsigned int flags)
 
 	fd = zvfs_reserve_fd();
 	if (fd < 0) {
-		k_free(mfd);
+		free(mfd);
 		errno = EMFILE;
 		return -1;
 	}

@@ -424,7 +424,7 @@ int dispatch_context_poll(DispatchContext *ctx, int timeout) {
 //     printk("[dispatch] poll called: total_fds=%zu, timeout=%d, terminate_pipe[0]=%d", 
 //             total_fds, timeout, ctx->terminate_pipe[0]);
 
-    k_msleep(5);
+    k_msleep(10);
     int result = poll(temp_fds, total_fds + 1, timeout);
 //     printk("[dispatch] poll returned: result=%d, errno=%d", result, errno);
     
