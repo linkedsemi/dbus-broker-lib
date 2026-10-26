@@ -17,7 +17,7 @@
 #include "util/dispatch.h"
 #include "util/error.h"
 
-LOG_MODULE_DECLARE(DBUS_BROKER, LOG_LEVEL_DBG);
+LOG_MODULE_DECLARE(dbus_broker, LOG_LEVEL_DBG);
 
 static int listener_dispatch(DispatchFile *file) {
         Listener *listener = c_container_of(file, Listener, socket_file);

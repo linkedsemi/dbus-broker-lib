@@ -58,7 +58,7 @@
 #include "util/dispatch.h"
 #include "util/error.h"
 
-// LOG_MODULE_DECLARE(DBUS_BROKER, LOG_LEVEL_INF);
+// LOG_MODULE_DECLARE(dbus_broker, LOG_LEVEL_INF);
 
 /**
  * dispatch_file_init() - initialize dispatch file

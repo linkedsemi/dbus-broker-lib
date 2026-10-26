@@ -23,7 +23,7 @@
 #include "util/string.h"
 #include <zephyr/logging/log.h>
 
-LOG_MODULE_REGISTER(DBUS_BROKER, LOG_LEVEL_DBG);
+LOG_MODULE_REGISTER(dbus_broker, LOG_LEVEL_DBG);
 
 bool main_arg_audit = false;
 int main_arg_controller = 3;

@@ -32,7 +32,7 @@
 #include "util/sockopt.h"
 #include "util/user.h"
 
-LOG_MODULE_REGISTER(DBUS_LOG_PEER, LOG_LEVEL_DBG);
+LOG_MODULE_REGISTER(dbus_log_peer, LOG_LEVEL_DBG);
 
 static int peer_dispatch_connection(Peer *peer, uint32_t events) {
         int r;
