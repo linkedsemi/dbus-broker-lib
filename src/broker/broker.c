@@ -36,7 +36,7 @@ Broker *g_broker = NULL;
 #include <fcntl.h>
 #endif
 
-LOG_MODULE_DECLARE(dbus_broker, LOG_LEVEL_DBG);
+LOG_MODULE_DECLARE(dbus_broker, LOG_LEVEL_WRN);
 
 /* Keep the original broker_new implementation but add Zephyr-specific parts */
 int broker_new(Broker **brokerp, Log *log, const char *machine_id, int controller_fd, uint64_t max_bytes, uint64_t max_fds, uint64_t max_matches, uint64_t max_objects) {

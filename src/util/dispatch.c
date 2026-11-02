@@ -499,6 +499,8 @@ int dispatch_context_poll(DispatchContext *ctx, int timeout) {
     size_t total_fds = ctx->n_fds_used;
     struct pollfd *pfds = ctx->poll_fds;
 
+//     LOG_INF("[dispatch] dispatch_context_poll: total_fds=%zu", total_fds);
+
     // Check if arrays are valid
     if ((total_fds > 0 && (!ctx->fds || !ctx->files)) ||
         !pfds || ctx->n_fds_allocated < total_fds) {
