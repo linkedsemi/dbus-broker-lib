@@ -69,6 +69,8 @@ struct DispatchContext {
         DispatchFile **files;
         size_t n_fds_allocated;
         size_t n_fds_used;
+        struct pollfd *poll_fds;                /* scratch set for poll(), n_fds_allocated + 1 entries */
+        uint32_t busy_ms;                       /* sub-millisecond rounds since the loop last yielded */
         CList ready_list;
         size_t n_files;
         int terminate_pipe[2];                  // Pipe for termination notification in poll
@@ -87,6 +89,8 @@ struct DispatchContext {
                 .n_fds_used = 0, \
                 .fds = NULL, \
                 .files = NULL, \
+                .poll_fds = NULL, \
+                .busy_ms = 0, \
         }
 
 int dispatch_context_init(DispatchContext *ctx);

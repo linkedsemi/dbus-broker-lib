@@ -40,6 +40,13 @@
  *               You must explicitly clear events once you handled them. The
  *               kernel never tells us about falling edges, so we must detect
  *               them manually (usually via EAGAIN).
+ *
+ * Zephyr port (the __ZEPHYR__ branches below): there is no epoll, so every
+ * round rebuilds a poll(2) set from @user_mask and the result is interpreted as
+ * level triggered. The loop blocks in poll() until a file becomes ready, and
+ * only work that is already pending (@ready_list non-empty) is dispatched
+ * without waiting first. See DISPATCH_IDLE_TIMEOUT_MS and
+ * DISPATCH_MAX_BUSY_MS for the two policy knobs and why they are what they are.
  */
 
 #include <c-list.h>
@@ -47,10 +54,89 @@
 #include <stdlib.h>
 
 #ifdef __ZEPHYR__
+#include <string.h>
+
 #include <zephyr/kernel.h>
 #include <zephyr/posix/poll.h>
 #include <zephyr/sys/timeutil.h>
 #include <zephyr/net/socket.h>
+
+/* TEMPORARY DIAGNOSTIC, read by openbmc_zephyr_app/app/src/thread_stats.c.
+ *
+ * The Zephyr branch below replaces epoll_wait() with one poll() over every
+ * registered file plus the wake-up pipe, so these counters answer the questions
+ * the CPU-share sample cannot: is the broker really moving data, or is it
+ * spinning on readiness it already handled, how big is the poll() set really
+ * (i.e. what CONFIG_ZVFS_POLL_MAX has to be), and with which timeout the loop
+ * actually ends up polling.
+ *
+ * Remove together with src/thread_stats.c and CONFIG_THREAD_RUNTIME_STATS.
+ */
+volatile uint32_t z_dispatch_rounds;      /* calls into poll() */
+volatile uint32_t z_dispatch_events;      /* fds reporting revents, summed */
+volatile uint32_t z_dispatch_idle_rounds; /* poll() returned 0 (nothing ready) */
+volatile uint32_t z_dispatch_sleep_ms;    /* time burned in the k_msleep() below */
+volatile uint32_t z_dispatch_nfds;        /* poll() set size of the last round */
+volatile uint32_t z_dispatch_peak_nfds;   /* largest set size seen */
+volatile int32_t z_dispatch_timeout_last; /* timeout the last poll() was given */
+volatile uint32_t z_dispatch_poll_ms_sum; /* total ms spent inside poll() */
+volatile uint32_t z_dispatch_poll_ms_last;
+volatile uint32_t z_dispatch_short_returns; /* poll() returned 0 without waiting */
+
+/* How long poll() may block when there is nothing left to dispatch.
+ *
+ * -1 (default) blocks until a file becomes ready. That is safe by construction
+ * here: the broker is the only thread that touches this context, so every
+ * change to a file's interest mask (dispatch_file_select/deselect, done in the
+ * dispatch callbacks) is already visible to poll() by the time it is called.
+ * The only cross-thread wake-up source, dispatch_context_terminate(), writes to
+ * terminate_pipe, which is always part of the poll set.
+ *
+ * A positive value makes the loop poll periodically instead. That is only
+ * useful to diagnose a suspected missed wake-up, because it costs a full
+ * round (a scan of the whole fd set) per period, forever, on an idle system.
+ *
+ * History: this used to be 100 ms, preceded by an unconditional k_msleep(10)
+ * before every single poll(). That sleep was there because the loop "never
+ * blocked" -- which turned out to be the symptom of a latched k_poll_signal in
+ * Zephyr's AF_UNIX poll path (see af_unix.c's unix_accept()), not a property of
+ * this loop: an unreset signal makes poll() return 0 immediately, and the sleep
+ * merely throttled the resulting spin to ~100 rounds/s. With that root cause
+ * fixed, both the sleep and the timeout are gone, together with the 10 ms of
+ * latency they added to every message.
+ */
+#ifndef DISPATCH_IDLE_TIMEOUT_MS
+#define DISPATCH_IDLE_TIMEOUT_MS (-1)
+#endif
+
+/* Fairness guard.
+ *
+ * The broker thread runs at preempt priority 0 -- above every application
+ * thread -- and CONFIG_TIMESLICE_SIZE=0 means equal priorities never rotate, so
+ * a loop that keeps finding work owns the core outright. Normally blocking in
+ * poll() is what hands the CPU back. If the fd set keeps reporting readiness
+ * that dispatch cannot consume (level-triggered poll() vs. edge-triggered
+ * epoll: e.g. a socket holding data that the socket layer refuses to read
+ * because the previous message has not been dequeued yet), the loop would spin.
+ *
+ * Once this many consecutive rounds have returned within the clock's
+ * resolution -- i.e. sub-millisecond rounds, which means poll() never handed
+ * the CPU to anybody and nothing took any measurable time -- the loop gives up
+ * one tick (10 ms at CONFIG_SYS_CLOCK_TICKS_PER_SEC=100). A round that takes at
+ * least a millisecond (blocked, or did real work) resets the budget, so
+ * ordinary traffic never pays for the guard and a hot spin is capped at a
+ * fraction of the core instead of taking it over.
+ *
+ * A poll() that returns 0 *without waiting at all* (see
+ * z_dispatch_short_returns) is not that case but a broken wait: it never
+ * consumed the timeout, so the guard above cannot see it (every such round is
+ * long enough to reset the budget on this SoC). It is handled separately and
+ * immediately, because 3000 rounds/s at priority 0 is what starves the whole
+ * system.
+ */
+#ifndef DISPATCH_MAX_BUSY_MS
+#define DISPATCH_MAX_BUSY_MS 20
+#endif
 #else
 #include <sys/epoll.h>
 #endif
@@ -59,6 +145,55 @@
 #include "util/error.h"
 
 // LOG_MODULE_DECLARE(dbus_broker, LOG_LEVEL_INF);
+
+#ifdef __ZEPHYR__
+/*
+ * Grow the fd tables of @ctx so that at least @need files fit. The poll() set
+ * gets one extra slot for the wake-up pipe, which is appended past the last
+ * file on every round.
+ *
+ * The tables are rebuilt in fresh memory and only committed once all of them
+ * were obtained: realloc() frees the old block on success, so failing halfway
+ * through leaves the context pointing at freed memory. The previous version did
+ * exactly that (two realloc()s, then free() of the new block on failure).
+ */
+static int dispatch_context_grow(DispatchContext *ctx, size_t need) {
+        size_t new_size = ctx->n_fds_allocated ? ctx->n_fds_allocated : 8;
+        struct pollfd *fds;
+        DispatchFile **files;
+        struct pollfd *poll_fds;
+
+        while (new_size < need)
+                new_size *= 2;
+
+        fds = malloc(new_size * sizeof(*fds));
+        files = malloc(new_size * sizeof(*files));
+        poll_fds = malloc((new_size + 1) * sizeof(*poll_fds));
+        if (!fds || !files || !poll_fds) {
+                free(fds);
+                free(files);
+                free(poll_fds);
+                return -ENOMEM;
+        }
+
+        if (ctx->n_fds_used) {
+                memcpy(fds, ctx->fds, ctx->n_fds_used * sizeof(*fds));
+                memcpy(files, ctx->files, ctx->n_fds_used * sizeof(*files));
+        }
+
+        free(ctx->fds);
+        free(ctx->files);
+        free(ctx->poll_fds);
+
+        ctx->fds = fds;
+        ctx->files = files;
+        ctx->poll_fds = poll_fds;
+        ctx->n_fds_allocated = new_size;
+
+        return 0;
+}
+
+#endif
 
 /**
  * dispatch_file_init() - initialize dispatch file
@@ -95,18 +230,10 @@ int dispatch_file_init(DispatchFile *file,
 #ifdef __ZEPHYR__
         // Expand arrays if needed.
         if (ctx->n_fds_used >= ctx->n_fds_allocated) {
-            size_t new_size = ctx->n_fds_allocated ? ctx->n_fds_allocated * 2 : 8;
-            struct pollfd *new_fds = realloc(ctx->fds, new_size * sizeof(struct pollfd));
-            DispatchFile **new_files = realloc(ctx->files, new_size * sizeof(DispatchFile *));
+            int ret = dispatch_context_grow(ctx, ctx->n_fds_used + 1);
 
-            if (!new_fds || !new_files) {
-                free(new_fds);
-                free(new_files);
-                return error_origin(-ENOMEM);
-            }
-            ctx->fds = new_fds;
-            ctx->files = new_files;
-            ctx->n_fds_allocated = new_size;
+            if (ret)
+                return error_origin(ret);
         }
 
         ctx->fds[ctx->n_fds_used].fd = fd;
@@ -151,9 +278,6 @@ int dispatch_file_init(DispatchFile *file,
         ssize_t write_result = write(ctx->terminate_pipe[1], &byte, 1);
         if (write_result < 0) {
             printk("[dispatch] dispatch_file_init: failed to write to terminate_pipe, errno=%d\n", errno);
-        } else {
-        //     printk("[dispatch] dispatch_file_init: woke up poll thread AFTER setting masks, user_mask=0x%x, kernel_mask=0x%x\n",
-        //             file->user_mask, file->kernel_mask);
         }
 #endif
 
@@ -196,8 +320,6 @@ void dispatch_file_deinit(DispatchFile *file) {
                 c_list_unlink(&file->ready_link);
                 --file->context->n_files;
                 
-                // printk("[dispatch] dispatch_file_deinit: removed file=%p, fd=%d, n_files=%zu, n_fds_used=%zu", 
-                //         file, file->fd, file->context->n_files, file->context->n_fds_used);
                 break;
             }
         }
@@ -291,26 +413,24 @@ int dispatch_context_init(DispatchContext *ctx) {
         *ctx = (DispatchContext)DISPATCH_CONTEXT_NULL(*ctx);
 
 #ifdef __ZEPHYR__
-        // Allocate initial space for pollfd structures
-        ctx->fds = calloc(8, sizeof(struct pollfd));
-        ctx->files = calloc(8, sizeof(DispatchFile *));
-        
-        if (!ctx->fds || !ctx->files) {
-            free(ctx->fds);
-            free(ctx->files);
-            return error_origin(-ENOMEM);
-        }
-        ctx->n_fds_allocated = 8;
+        // Allocate initial space for the fd tables and the poll() scratch set
+        int ret = dispatch_context_grow(ctx, 8);
+        if (ret)
+            return error_origin(ret);
 
         // Initialize termination pipe
-        int ret = socketpair(AF_UNIX, SOCK_STREAM, 0, ctx->terminate_pipe);
+        ret = socketpair(AF_UNIX, SOCK_STREAM, 0, ctx->terminate_pipe);
         if (ret < 0) {
             printk("[dispatch] socketpair failed: %d\n", errno);
             free(ctx->fds);
             free(ctx->files);
+            free(ctx->poll_fds);
+            ctx->fds = NULL;
+            ctx->files = NULL;
+            ctx->poll_fds = NULL;
+            ctx->n_fds_allocated = 0;
             return error_origin(-errno);
         }
-        // printk("Termination pipe initialized: [%d, %d]", ctx->terminate_pipe[0], ctx->terminate_pipe[1]);
 #else
         ctx->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
         if (ctx->epoll_fd < 0)
@@ -331,8 +451,7 @@ int dispatch_context_init(DispatchContext *ctx) {
  * safe to call this function multiple times.
  */
 void dispatch_context_deinit(DispatchContext *ctx) {
-        // printk("[dispatch] dispatch_context_deinit: n_files=%zu, n_fds_used=%zu, ready_list_empty=%d", 
-        //         ctx->n_files, ctx->n_fds_used, c_list_is_empty(&ctx->ready_list));
+
         
         c_assert(!ctx->n_files);
         c_assert(c_list_is_empty(&ctx->ready_list));
@@ -340,8 +459,10 @@ void dispatch_context_deinit(DispatchContext *ctx) {
 #ifdef __ZEPHYR__
         free(ctx->fds);
         free(ctx->files);
+        free(ctx->poll_fds);
         ctx->fds = NULL;
         ctx->files = NULL;
+        ctx->poll_fds = NULL;
 
         // Close termination pipes
         if (ctx->terminate_pipe[0] != -1) {
@@ -376,61 +497,104 @@ void dispatch_context_deinit(DispatchContext *ctx) {
 int dispatch_context_poll(DispatchContext *ctx, int timeout) {
 #ifdef __ZEPHYR__
     size_t total_fds = ctx->n_fds_used;
-    
+    struct pollfd *pfds = ctx->poll_fds;
+
     // Check if arrays are valid
-    if (total_fds > 0 && (!ctx->fds || !ctx->files)) {
-        printk("[dispatch] dispatch_context_poll: n_fds_used=%zu but fds or files is NULL!\n", total_fds);
+    if ((total_fds > 0 && (!ctx->fds || !ctx->files)) ||
+        !pfds || ctx->n_fds_allocated < total_fds) {
+        printk("[dispatch] dispatch_context_poll: invalid fd tables, n_fds_used=%zu allocated=%zu\n",
+                total_fds, ctx->n_fds_allocated);
         return error_origin(-EFAULT);
     }
-    
-    struct pollfd *temp_fds = malloc((total_fds + 1) * sizeof(struct pollfd));
-    DispatchFile **temp_files = malloc((total_fds + 1) * sizeof(DispatchFile *));
-    if (!temp_fds || !temp_files) {
-        free(temp_fds);
-        free(temp_files);
-        return error_origin(-ENOMEM);
-    }
 
-    // 复制原始的 fds 和 files 指针，但根据 user_mask 设置要监听的事件
+    /* Build the poll() set from the interest masks, i.e. what epoll_ctl()
+     * registered on Linux. The array belongs to the context (see
+     * dispatch_context_grow()), so a round no longer allocates: this used to be
+     * two malloc()/free() pairs per round, on a loop that runs hundreds of
+     * times per second. */
     for (size_t i = 0; i < total_fds; i++) {
-        if (!ctx->files[i]) {
+        DispatchFile *f = ctx->files[i];
+
+        if (!f) {
             printk("[dispatch] dispatch_context_poll: files[%u] is NULL!\n", i);
-            free(temp_fds);
-            free(temp_files);
             return error_origin(-EFAULT);
         }
-        temp_fds[i].fd = ctx->fds[i].fd;
-        temp_fds[i].events = ctx->files[i]->user_mask;  // 监听 user_mask 中的事件
-        temp_fds[i].revents = 0;
-        temp_files[i] = ctx->files[i];  // 复制指针
+        pfds[i].fd = ctx->fds[i].fd;
+        pfds[i].events = f->user_mask;  // 监听 user_mask 中的事件
+        pfds[i].revents = 0;
     }
 
     // Add terminate_pipe[0] to poll set for wake-up notifications
-    temp_fds[total_fds].fd = ctx->terminate_pipe[0];
-    temp_fds[total_fds].events = POLLIN;
-    temp_fds[total_fds].revents = 0;
-    temp_files[total_fds] = NULL;  // No DispatchFile for terminate_pipe
-    
+    pfds[total_fds].fd = ctx->terminate_pipe[0];
+    pfds[total_fds].events = POLLIN;
+    pfds[total_fds].revents = 0;
+
     // Validate all FDs before calling poll
     for (size_t i = 0; i < total_fds + 1; i++) {
-        if (temp_fds[i].fd < 0) {
-            printk("[dispatch] dispatch_context_poll: Invalid fd at index %zu: fd=%d\n", i, temp_fds[i].fd);
-            free(temp_fds);
-            free(temp_files);
+        if (pfds[i].fd < 0) {
+            printk("[dispatch] dispatch_context_poll: Invalid fd at index %zu: fd=%d\n", i, pfds[i].fd);
             return error_origin(-EINVAL);
         }
     }
-    
-//     printk("[dispatch] poll called: total_fds=%zu, timeout=%d, terminate_pipe[0]=%d", 
-//             total_fds, timeout, ctx->terminate_pipe[0]);
 
-    k_msleep(10);
-    int result = poll(temp_fds, total_fds + 1, timeout);
-//     printk("[dispatch] poll returned: result=%d, errno=%d", result, errno);
-    
+    /* Recorded for the diagnostics, so a sample shows what this round asked
+     * for (negative = wait for the next event, 0 = non-blocking). */
+    z_dispatch_timeout_last = timeout;
+
+    /* Fairness guard, see DISPATCH_MAX_BUSY_MS. Only time spent without ever
+     * blocking counts, so neither an idle loop (blocked right below) nor a lone
+     * request/reply exchange ever pays for it. */
+    if (ctx->busy_ms >= DISPATCH_MAX_BUSY_MS) {
+        int64_t sleep_t0 = k_uptime_get();
+
+        k_msleep(1);  // one tick: 10 ms with CONFIG_SYS_CLOCK_TICKS_PER_SEC=100
+        z_dispatch_sleep_ms += (uint32_t)(k_uptime_get() - sleep_t0);
+        ctx->busy_ms = 0;
+    }
+
+    int64_t poll_t0 = k_uptime_get();
+    int result = poll(pfds, total_fds + 1, timeout);
+
+    /* How long poll() actually slept: tells a blocking wait from an early
+     * return (the fd was already ready, EINTR, a wait queue that is signalled
+     * for good, ...).
+     *
+     * Three cases:
+     *   - it waited (>= 1 ms): the CPU was handed over, reset the guard;
+     *   - it returned 0 without waiting: a broken wait, handled below;
+     *   - it returned something within the clock's resolution: busy, but it
+     *     did dispatch work, so it only counts towards DISPATCH_MAX_BUSY_MS. */
+    z_dispatch_poll_ms_last = (uint32_t)(k_uptime_get() - poll_t0);
+    z_dispatch_poll_ms_sum += z_dispatch_poll_ms_last;
+
+    if (z_dispatch_poll_ms_last != 0) {
+        ctx->busy_ms = 0;
+    } else if (result == 0 && timeout != 0) {
+        /* poll() neither waited nor found anything -- see the comment above
+         * DISPATCH_MAX_BUSY_MS. Hand the CPU back for one tick: without this
+         * the loop spins at ~3000 rounds/s on preempt priority 0 and nothing
+         * else in the system ever runs. */
+        int64_t sleep_t0 = k_uptime_get();
+
+        z_dispatch_short_returns++;
+        k_msleep(1);
+        z_dispatch_sleep_ms += (uint32_t)(k_uptime_get() - sleep_t0);
+        ctx->busy_ms = 0;
+    } else {
+        if (ctx->busy_ms < DISPATCH_MAX_BUSY_MS)
+            ctx->busy_ms += 1;
+    }
+
+    z_dispatch_rounds++;
+    z_dispatch_nfds = (uint32_t)(total_fds + 1);
+    if (z_dispatch_nfds > z_dispatch_peak_nfds) {
+        z_dispatch_peak_nfds = z_dispatch_nfds;
+    }
+    if (result == 0) {
+        z_dispatch_idle_rounds++;
+    }
+
     if (result < 0) {
-        free(temp_fds);
-        free(temp_files);
         if (errno == EINTR)
             return 0;
         printk("[dispatch] dispatch_context_poll: poll error, errno=%d\n", errno);
@@ -439,7 +603,7 @@ int dispatch_context_poll(DispatchContext *ctx, int timeout) {
 
     // Clear the terminate_pipe by reading once
     // Note: Zephyr's socketpair recv doesn't support MSG_DONTWAIT, so we only read once
-    if (temp_fds[total_fds].revents & POLLIN) {
+    if (pfds[total_fds].revents & POLLIN) {
         char buffer[32];
         ssize_t read_bytes = recv(ctx->terminate_pipe[0], buffer, sizeof(buffer), 0);
         if (read_bytes <= 0) {
@@ -452,19 +616,12 @@ int dispatch_context_poll(DispatchContext *ctx, int timeout) {
     // 对于 poll，revents 表示的是当前状态，而不是边沿事件
     // 因此我们只关心 user_mask 中请求的事件，并直接用 revents 的对应位来更新
     for (size_t i = 0; i < total_fds; i++) {
-        DispatchFile *f = temp_files[i];
+        DispatchFile *f = ctx->files[i];
 
         // 检查 NULL 指针和野指针
         if (!f || f->fd < 0) {
             printk("[dispatch] dispatch_context_poll: fd[%u] has invalid DispatchFile\n", i);
             continue;
-        }
-
-        // 验证 fd 匹配
-        if (temp_fds[i].fd != f->fd) {
-            printk("[dispatch] dispatch_context_poll: fd mismatch! temp_fds[%u].fd=%d, files[%u]->fd=%d\n",
-                    i, temp_fds[i].fd, i, f->fd);
-            continue;  // 跳过不匹配的
         }
 
         // 验证 context 指针
@@ -473,23 +630,26 @@ int dispatch_context_poll(DispatchContext *ctx, int timeout) {
             continue;
         }
 
-        if (temp_fds[i].revents) {
-            // 只保留在 user_mask 中的事件
-            uint32_t new_events = temp_fds[i].revents & f->kernel_mask & f->user_mask;
-            f->events = new_events;  // 直接赋值，不累加，因为 poll 是电平触发
-            if (f->events && !c_list_is_linked(&f->ready_link))
+        if (pfds[i].revents)
+            z_dispatch_events++;
+
+        /* Only events somebody selected are of interest. The mask is assigned
+         * rather than accumulated, because revents describes the current state
+         * (level triggered), not an edge.
+         *
+         * Note that revents can be non-zero while nothing survives the mask
+         * (POLLHUP/POLLERR on a file that deselected them, events == 0 on
+         * purpose, ...). Such a file must be taken off the ready list as well,
+         * otherwise dispatch() would call it with no pending events. */
+        f->events = pfds[i].revents & f->kernel_mask & f->user_mask;
+        if (f->events) {
+            if (!c_list_is_linked(&f->ready_link))
                 c_list_link_tail(&f->context->ready_list, &f->ready_link);
         } else {
-            // 如果poll没有返回事件，清除这个fd的所有旧events
-            f->events = 0;
-            // 如果 fd 不再有事件，从 ready_list 中移除
             if (c_list_is_linked(&f->ready_link))
                 c_list_unlink(&f->ready_link);
         }
     }
-
-    free(temp_fds);
-    free(temp_files);
 
 #else
         _c_cleanup_(c_freep) void *buffer = NULL;
@@ -551,22 +711,38 @@ int dispatch_context_dispatch(DispatchContext *ctx) {
         DispatchFile *file;
         int r;
 
-        // printk("[dispatch] dispatch_context_dispatch ENTER, ready_list empty=%d, n_fds_used=%zu, source=%d\n", 
-        //         c_list_is_empty(&ctx->ready_list), ctx->n_fds_used, ctx->source);
+#ifdef __ZEPHYR__
+        int timeout;
 
+        /*
+         * Block in poll() only when there is nothing left to dispatch.
+         *
+         * Every ready file is dispatched exactly once per round, and files
+         * whose callbacks left work pending are re-linked onto ready_list. A
+         * non-empty ready_list is therefore work that the kernel will not
+         * report again, and waiting for an event on it is what used to cost up
+         * to 100 ms per round; polling without blocking costs one round.
+         *
+         * In every other case block until a file becomes ready. No wake-up can
+         * be missed: interest masks are only changed by the callbacks of this
+         * same thread, i.e. before poll() is entered again, and the only
+         * cross-thread wake-up (dispatch_context_terminate()) writes to
+         * terminate_pipe, which is always part of the set.
+         */
+        if (ctx->source)
+                timeout = 0;            /* polled by the caller (sd-event) */
+        else if (c_list_is_empty(&ctx->ready_list))
+                timeout = DISPATCH_IDLE_TIMEOUT_MS;
+        else
+                timeout = 0;
+
+        r = dispatch_context_poll(ctx, timeout);
+#else
         /* Use non-blocking poll (timeout=0) to avoid blocking in dispatch phase.
          * The blocking should happen in sd_event_wait, not here. */
-        r = dispatch_context_poll(ctx, ctx->source ? 0 :
-#ifdef __ZEPHYR__
-                                  100   /* Zephyr: 100ms timeout avoids blocking
-                                         * forever when no POLLOUT is signaled */
-#else
-                                  -1
+        r = dispatch_context_poll(ctx, ctx->source ? 0 : -1);
 #endif
-                                  );
-        
-        // printk("[dispatch] dispatch_context_poll returned %d\n", r);
-        
+
         if (r)
                 return error_fold(r);
 
@@ -586,13 +762,11 @@ int dispatch_context_dispatch(DispatchContext *ctx) {
         c_list_swap(&todo, &ctx->ready_list);
 
         while ((file = c_list_first_entry(&todo, DispatchFile, ready_link))) {
-                // printk("dispatch_context_dispatch: About to dispatch file=%p\n", file);
                 if (!file) {
                         printk("[dispatch] dispatch_context_dispatch: file is NULL!\n");
                         break;
                 }
                 if (file->fd < 0) {
-                        // printk("dispatch_context_dispatch: file->fd is invalid: %d\n", file->fd);
                         c_list_unlink(&file->ready_link);
                         continue;
                 }
@@ -622,8 +796,6 @@ int dispatch_context_dispatch(DispatchContext *ctx) {
         }
 
         c_assert(c_list_is_empty(&todo));
-        // printk("[dispatch] dispatch_context_dispatch returning %d, ready_list empty=%d\n", r, 
-        //         c_list_is_empty(&ctx->ready_list));
         return r;
 }
 
