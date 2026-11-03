@@ -61,6 +61,19 @@
 #include <zephyr/sys/timeutil.h>
 #include <zephyr/net/socket.h>
 
+/* "The broker is still dispatching" counter, read by the application watchdog
+ * (openbmc_zephyr_app/app/src/watchdog_feed.c).
+ *
+ * Bumped once per dispatch round below. A feeder thread that sees it unchanged
+ * across a whole feed interval stops feeding the hardware watchdog, so a
+ * deadlocked or wedged dispatch loop resets the SoC instead of hanging forever.
+ *
+ * Deliberately kept OUTSIDE the TEMPORARY DIAGNOSTIC block that follows: that
+ * block is scheduled for removal together with src/thread_stats.c, and the
+ * watchdog must not lose its heartbeat when it goes.
+ */
+volatile uint32_t z_dispatch_heartbeat;
+
 /* TEMPORARY DIAGNOSTIC, read by openbmc_zephyr_app/app/src/thread_stats.c.
  *
  * The Zephyr branch below replaces epoll_wait() with one poll() over every
@@ -588,6 +601,7 @@ int dispatch_context_poll(DispatchContext *ctx, int timeout) {
     }
 
     z_dispatch_rounds++;
+    z_dispatch_heartbeat++;  /* read by the application watchdog */
     z_dispatch_nfds = (uint32_t)(total_fds + 1);
     if (z_dispatch_nfds > z_dispatch_peak_nfds) {
         z_dispatch_peak_nfds = z_dispatch_nfds;
