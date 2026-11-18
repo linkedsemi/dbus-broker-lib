@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 // #include <sys/un.h>
+#include "dbus/connection.h"
 #include "dbus/message.h"
 #include "dbus/queue.h"
 #include "dbus/socket.h"
@@ -951,6 +952,13 @@ static int socket_dispatch_write(Socket *socket) {
         c_list_for_each_entry_safe(buffer, safe, &socket->out.queue, link) {
                 if (i >= n_msgs)
                         break;
+
+#if defined(CONFIG_OPENBMC_IPMI_LAT)
+                /* Latency probe: sendmmsg() accepted this message's bytes, so
+                 * the receiver's wakeup is now the only thing left. */
+                if (buffer->message)
+                        connection_lat_probe_written(buffer->message);
+#endif
 
                 if (socket_buffer_consume(buffer, msgs[i].msg_len)) {
                         if (buffer->message && buffer->message->fds) {

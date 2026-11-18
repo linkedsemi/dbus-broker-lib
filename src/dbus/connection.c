@@ -4,14 +4,116 @@
 
 #include <c-stdaux.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/epoll.h>
 #include <sys/types.h>
 #include "dbus/connection.h"
 #include "dbus/message.h"
+#include "dbus/protocol.h"
 #include "dbus/socket.h"
 #include "util/dispatch.h"
 #include "util/error.h"
 #include "util/user.h"
+
+#if defined(CONFIG_OPENBMC_IPMI_LAT)
+/*
+ * One-hop D-Bus latency probe (diagnostic, temporary).
+ *
+ * Splits each D-Bus hop of one LAN IPMI request into three segments by marking
+ * the two moments the broker itself is involved in:
+ *
+ *   <sender writes> | dequeued from sender socket (IN) | routed | queued onto
+ *   receiver socket (FWD) | <receiver wakes up and reads>
+ *
+ * Only messages belonging to xyz.openbmc_project.Ipmi.Server.execute() and its
+ * reply are considered; the system carries plenty of unrelated sensor traffic
+ * whose marks would otherwise land in the sample slot being timed.
+ *
+ * The request serial is remembered so that the matching method_return can be
+ * told apart from the concurrent replies of sensor polls. See ipmi_lat.c (app)
+ * for the consumer side.
+ */
+void ipmi_lat_brq_in(void);
+void ipmi_lat_brq_fwd(void);
+void ipmi_lat_brs_in(void);
+void ipmi_lat_brs_fwd(void);
+void ipmi_lat_brq_wout(void);
+
+enum {
+        LAT_MSG_NONE,
+        LAT_MSG_REQUEST,
+        LAT_MSG_REPLY,
+};
+
+/* Serial of the pending execute() call as sent by phosphor-net-ipmid, 0 if none. */
+static uint32_t lat_req_serial;
+
+static int lat_classify(Message *message) {
+        if (!message)
+                return LAT_MSG_NONE;
+
+        if (message->header->type == DBUS_MESSAGE_TYPE_METHOD_CALL) {
+                if (!message->parsed && message_parse_metadata(message))
+                        return LAT_MSG_NONE;
+
+                if (message->metadata.fields.interface &&
+                    message->metadata.fields.member &&
+                    !strcmp(message->metadata.fields.interface, "xyz.openbmc_project.Ipmi.Server") &&
+                    !strcmp(message->metadata.fields.member, "execute"))
+                        return LAT_MSG_REQUEST;
+
+                return LAT_MSG_NONE;
+        }
+
+        if ((message->header->type == DBUS_MESSAGE_TYPE_METHOD_RETURN ||
+             message->header->type == DBUS_MESSAGE_TYPE_ERROR) &&
+            lat_req_serial) {
+                if (!message->parsed && message_parse_metadata(message))
+                        return LAT_MSG_NONE;
+
+                if (message->metadata.fields.reply_serial == lat_req_serial)
+                        return LAT_MSG_REPLY;
+        }
+
+        return LAT_MSG_NONE;
+}
+
+/* Mark the moment a message was fully dequeued from a client's socket. */
+static void lat_probe_in(Message *message) {
+        switch (lat_classify(message)) {
+        case LAT_MSG_REQUEST:
+                lat_req_serial = message_read_serial(message);
+                ipmi_lat_brq_in();
+                break;
+        case LAT_MSG_REPLY:
+                ipmi_lat_brs_in();
+                break;
+        default:
+                break;
+        }
+}
+
+/* Mark the moment the broker actually handed a message to sendmmsg(). */
+void connection_lat_probe_written(Message *message) {
+        if (lat_classify(message) == LAT_MSG_REQUEST)
+                ipmi_lat_brq_wout();
+}
+
+/* Mark the moment a message was queued onto a client's outbound socket. */
+static void lat_probe_out(Message *message) {
+        switch (lat_classify(message)) {
+        case LAT_MSG_REQUEST:
+                ipmi_lat_brq_fwd();
+                break;
+        case LAT_MSG_REPLY:
+                lat_req_serial = 0;
+                ipmi_lat_brs_fwd();
+                break;
+        default:
+                break;
+        }
+}
+#endif /* CONFIG_OPENBMC_IPMI_LAT */
 
 static int connection_init(Connection *c,
                            DispatchContext *dispatch_ctx,
@@ -323,6 +425,10 @@ int connection_dequeue(Connection *connection, Message **messagep) {
                 }
         }
 
+#if defined(CONFIG_OPENBMC_IPMI_LAT)
+        lat_probe_in(message);
+#endif
+
 exit:
         *messagep = message;
         message = NULL;
@@ -364,6 +470,10 @@ int connection_queue(Connection *connection, User *user, Message *message) {
                 return 0;
         else if (r)
                 return error_fold(r);
+
+#if defined(CONFIG_OPENBMC_IPMI_LAT)
+        lat_probe_out(message);
+#endif
 
         dispatch_file_select(&connection->socket_file, EPOLLOUT);
         return 0;

@@ -118,8 +118,24 @@ volatile uint32_t z_dispatch_short_returns; /* poll() returned 0 without waiting
  * fixed, both the sleep and the timeout are gone, together with the 10 ms of
  * latency they added to every message.
  */
+/*
+ * 5000 ms, not -1: the application watchdog (watchdog_feed.c) treats
+ * z_dispatch_heartbeat -- incremented once per round, i.e. once per poll()
+ * that returned -- as proof that the broker thread is still running. With an
+ * infinite timeout an idle bus makes poll() block forever, no round ever
+ * completes, and the feeder cannot tell "nothing to do" from "wedged": it stops
+ * feeding and the board resets while perfectly healthy. A one-shot 30 s window
+ * with no D-Bus traffic at all (fresh boot, host powered off) is enough to hit
+ * that, and it did.
+ *
+ * A finite timeout keeps the health check meaningful in both directions: an
+ * idle broker wakes every 5 s and bumps the heartbeat, while a broker stuck
+ * inside the loop (or one whose thread died) still stops bumping it. The cost
+ * is one scan of the fd set every 5 s on an idle system (~tens of us), not the
+ * per-round spin that DISPATCH_MAX_BUSY_MS exists to bound.
+ */
 #ifndef DISPATCH_IDLE_TIMEOUT_MS
-#define DISPATCH_IDLE_TIMEOUT_MS (-1)
+#define DISPATCH_IDLE_TIMEOUT_MS (5000)
 #endif
 
 /* Fairness guard.

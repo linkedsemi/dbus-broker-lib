@@ -67,6 +67,12 @@ void connection_close(Connection *connection);
 int connection_dispatch(Connection *connection, uint32_t events);
 
 int connection_dequeue(Connection *connection, Message **messagep);
+
+#if defined(CONFIG_OPENBMC_IPMI_LAT)
+/* Diagnostic hook: marks the IPMI request/reply as handed to sendmmsg()
+ * (called from socket_dispatch_write()). */
+void connection_lat_probe_written(Message *message);
+#endif
 int connection_queue(Connection *connection, User *user, Message *message);
 
 C_DEFINE_CLEANUP(Connection *, connection_deinit);
