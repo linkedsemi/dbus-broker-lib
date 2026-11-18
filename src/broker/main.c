@@ -28,6 +28,12 @@ LOG_MODULE_REGISTER(dbus_broker, LOG_LEVEL_DBG);
 bool main_arg_audit = false;
 int main_arg_controller = 3;
 int main_arg_log = -1;
+/* Only broker_main() below reads this, and the application never calls it: it
+ * deploys the broker itself (openbmc_zephyr_app/app/src/dbroker.c), which reads
+ * the real per-unit machine id from /overlay/etc/machine-id and passes it to
+ * broker_new() directly. The constant is kept so that this standalone entry
+ * point still passes the strlen() == 32 check in broker_new() if it is ever
+ * used; do not treat it as the bus identity of the built image. */
 // const char *main_arg_machine_id = NULL;
 const char *main_arg_machine_id = "0123456789abcdef0123456789abcdef";
 uint64_t main_arg_max_bytes = 512 * 1024 * 1024;
